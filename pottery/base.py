@@ -30,6 +30,7 @@ from typing import ContextManager
 from typing import Final
 from typing import FrozenSet
 from typing import Generator
+from typing import Hashable
 from typing import Iterable
 from typing import List
 from typing import Protocol
@@ -41,6 +42,7 @@ from redis import Redis
 from redis import RedisError
 from redis.asyncio import Redis as AIORedis
 from redis.client import Pipeline
+from redis.cluster import RedisCluster
 
 from .annotations import JSONTypes
 from .exceptions import InefficientAccessWarning
@@ -77,12 +79,24 @@ def random_key(*,
     return key
 
 
-def _connection_args(redis: Redis) -> Tuple[str, int, int]:
+def _connection_args(redis: Redis | RedisCluster) -> Hashable:
+    if isinstance(redis, RedisCluster):
+        nodes = redis.get_nodes() or list(
+            redis.nodes_manager.startup_nodes.values()
+        )
+        return frozenset((node.host, int(node.port)) for node in nodes)
+    kwargs = redis.connection_pool.connection_kwargs
     return (
-        redis.connection_pool.connection_kwargs['host'],
-        redis.connection_pool.connection_kwargs.get('port', 6379),
-        redis.connection_pool.connection_kwargs.get('db', 0),
+        kwargs.get('host') or kwargs.get('path', ''),
+        kwargs.get('port', 6379),
+        kwargs.get('db', 0),
     )
+
+
+def _keyslot(redis: Redis | RedisCluster, key: str) -> int | None:
+    if isinstance(redis, RedisCluster):
+        return int(redis.keyslot(key))
+    return None
 
 
 class _Common:
@@ -185,7 +199,7 @@ class _Pipelined(abc.ABC):
     @final
     @contextlib.contextmanager
     def __watch_keys(self, *keys: str) -> Generator[Pipeline, None, None]:
-        with self.redis.pipeline() as pipeline:
+        with self.redis.pipeline(transaction=True) as pipeline:
             pipeline.watch(*keys)  # Available since Redis 2.2.0
             try:
                 yield pipeline
@@ -211,7 +225,8 @@ class _Pipelined(abc.ABC):
         for container in (self, *others):
             if isinstance(container, _Pipelined):
                 connection = _connection_args(container.redis)
-                redis_clients[connection].append(container)
+                slot = _keyslot(container.redis, container.key)
+                redis_clients[(connection, slot)].append(container)
         for containers in redis_clients.values():
             keys = (container.key for container in containers)
             pipeline = containers[0].__watch_keys(*keys)
