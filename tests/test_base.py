@@ -22,6 +22,9 @@ from typing import Generator
 
 import pytest
 from redis import Redis
+from redis.cluster import ClusterNode
+from redis.cluster import RedisCluster
+from redis.exceptions import RedisClusterException
 
 from pottery import RandomKeyError
 from pottery import RedisDict
@@ -145,11 +148,134 @@ class TestEncodable:
         repr(tel)
 
 
+def _fake_keyslot(key: str) -> int:
+    if '{' in key and '}' in key:
+        start = key.index('{') + 1
+        end = key.index('}', start)
+        if end > start:
+            key = key[start:end]
+    return sum(key.encode('utf-8')) % 16384
+
+
+class _FakeClusterPipeline:
+    def __init__(
+        self,
+        store: dict[str, dict[bytes, bytes]],
+        transaction: bool | None = None,
+    ) -> None:
+        self._store = store
+        self._transaction = bool(transaction)
+        self._slots: set[int] = set()
+        self._ops: list[tuple[str, dict[str, str]]] = []
+
+    def __enter__(self) -> '_FakeClusterPipeline':
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self._ops.clear()
+
+    def __len__(self) -> int:
+        return len(self._ops)
+
+    def watch(self, *keys: str) -> bool:
+        if not self._transaction:
+            raise RedisClusterException(
+                'method watch() is not supported outside of transactional context'
+            )
+        for key in keys:
+            self._slots.add(_fake_keyslot(key))
+        if len(self._slots) > 1:
+            raise RedisClusterException(
+                'All keys involved in a cluster transaction must map to the same slot'
+            )
+        return True
+
+    def multi(self) -> None:
+        if not self._transaction:
+            raise RedisClusterException(
+                'method multi() is not supported outside of transactional context'
+            )
+
+    def exists(self, key: str) -> int:
+        self._slots.add(_fake_keyslot(key))
+        return int(bool(self._store.get(key)))
+
+    def hset(self, key: str, mapping: dict[str, str]) -> int:
+        self._slots.add(_fake_keyslot(key))
+        self._ops.append((key, mapping))
+        return len(mapping)
+
+    def execute(self) -> list[int]:
+        if len(self._slots) > 1:
+            raise RedisClusterException(
+                'All keys involved in a cluster transaction must map to the same slot'
+            )
+        results: list[int] = []
+        for key, mapping in self._ops:
+            bucket = self._store.setdefault(key, {})
+            for field, val in mapping.items():
+                bucket[field.encode('utf-8')] = val.encode('utf-8')
+            results.append(len(mapping))
+        self._ops.clear()
+        return results
+
+
+def _make_fake_redis_cluster() -> Redis:
+    store: dict[str, dict[bytes, bytes]] = {}
+    cluster = object.__new__(RedisCluster)
+    nodes = [ClusterNode('127.0.0.1', 7000), ClusterNode('127.0.0.1', 7001)]
+
+    def hscan_iter(key: str) -> Generator[tuple[bytes, bytes], None, None]:
+        yield from store.get(key, {}).items()
+
+    setattr(cluster, 'get_nodes', lambda: nodes)
+    setattr(cluster, 'keyslot', _fake_keyslot)
+    setattr(
+        cluster,
+        'pipeline',
+        lambda transaction=None, shard_hint=None: _FakeClusterPipeline(
+            store, transaction
+        ),
+    )
+    setattr(cluster, 'hgetall', lambda key: dict(store.get(key, {})))
+    setattr(
+        cluster,
+        'hget',
+        lambda key, field: store.get(key, {}).get(field.encode('utf-8')),
+    )
+    setattr(cluster, 'hlen', lambda key: len(store.get(key, {})))
+    setattr(cluster, 'hscan_iter', hscan_iter)
+    setattr(
+        cluster,
+        'unlink',
+        lambda *keys: sum(1 for k in keys if store.pop(k, None) is not None),
+    )
+    return cluster  # type: ignore[return-value]
+
+
 class TestPipelined:
     @staticmethod
     def test_abc_cant_be_instantiated():
         with pytest.raises(TypeError):
             _Pipelined()
+
+    @staticmethod
+    def test_redis_cluster_dict_update_and_comparison() -> None:
+        cluster = _make_fake_redis_cluster()
+        data = RedisDict(key='data:test', redis=cluster)
+        data.update({'key': 'value'})  # type: ignore[arg-type]
+        assert data['key'] == 'value'
+
+        # Cross-slot update & equality on the same RedisCluster avoid cross-slot watch errors
+        other = RedisDict(key='other:slot', redis=cluster, extra=42)
+        data.update(other)
+        assert data.to_dict() == {'key': 'value', 'extra': 42}
+        assert data != other
+
+        # Same-slot containers on the same RedisCluster share a transaction pipeline cleanly
+        tag_a = RedisDict(key='{acct}:a', redis=cluster, x=1)
+        tag_b = RedisDict(key='{acct}:b', redis=cluster, x=1)
+        assert tag_a == tag_b
 
 
 class TestComparable:
